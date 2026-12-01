@@ -63,10 +63,14 @@ const RETURN_BARS = 5; // the 5-min return window
 // Last few closes (bigint, price_scale 5), oldest first.
 const closes: bigint[] = [];
 let coreBought = false;
+let coreAttempts = 0;
 let sliceIn = true; // the slice starts inside the core position
 let lastLegSeq = -1;
 let legCounter = 0;
-let pending: { clientId: string; kind: 'core' | 'sell' | 'buy' } | null = null;
+// An order's fill (or rejection) always arrives in the very next batch; the
+// decidedSeq is kept so a fill that somehow never arrives cannot stall the
+// bot forever — the pending order is dropped after 3 batches and retried.
+let pending: { clientId: string; kind: 'core' | 'sell' | 'buy'; decidedSeq: number } | null = null;
 
 // Quantity of the symbol worth `usd` micro-USDC at `price` (price_scale 5,
 // qty_scale 8, quote_scale 6): value(qty, price) = qty * price / 10^7.
@@ -98,6 +102,9 @@ await runBars({
         pending = null;
         break;
       }
+      // Defensive: a fill that never arrives (the protocol guarantees one in
+      // the next batch) must not stall the bot — drop it after 3 batches.
+      if (pending !== null && batch.seq - pending.decidedSeq > 3) pending = null;
     }
 
     // 2. Never trade during warm-up: every order would be rejected.
@@ -111,12 +118,15 @@ await runBars({
 
     // 3. Core: buy everything on the first tradable batch, once. While a
     // core buy is in flight (pending), wait for its fill; a rejection clears
-    // pending and the buy is retried on a later batch.
+    // pending and the buy is retried on a later batch with a FRESH client_id
+    // (reusing one would risk a duplicate_client_id rejection). The buy is
+    // skipped outright if cash is below the $100 minimum notional.
     if (!coreBought && pending === null) {
       const cash = state.cash;
-      if (cash > 0n) {
-        const id = 'core1';
-        pending = { clientId: id, kind: 'core' };
+      if (cash >= BUY_MIN_CASH) {
+        coreAttempts += 1;
+        const id = `core${coreAttempts}`;
+        pending = { clientId: id, kind: 'core', decidedSeq: batch.seq };
         const order: BuyInput = {
           side: 'buy',
           symbol: SYMBOL,
@@ -156,7 +166,7 @@ await runBars({
         if (state.value(SYMBOL, sellQty, close) < SLICE_MIN_VALUE) return [];
         legCounter += 1;
         const id = `s${legCounter}`;
-        pending = { clientId: id, kind: 'sell' };
+        pending = { clientId: id, kind: 'sell', decidedSeq: batch.seq };
         const order: SellInput = {
           side: 'sell',
           symbol: SYMBOL,
@@ -176,7 +186,7 @@ await runBars({
       if (spend < BUY_MIN_CASH) return [];
       legCounter += 1;
       const id = `s${legCounter}`;
-      pending = { clientId: id, kind: 'buy' };
+      pending = { clientId: id, kind: 'buy', decidedSeq: batch.seq };
       const order: BuyInput = {
         side: 'buy',
         symbol: SYMBOL,
